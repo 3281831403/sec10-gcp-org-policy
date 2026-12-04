@@ -13,12 +13,16 @@ STAGES = ("ingest", "merge", "resolve", "evaluate", "verdict")
 MODES = ("allow", "deny", "enforce")
 MAX_RULES = 12
 MAX_VALUES = 8
-MAX_SEGMENT = 16
 MAX_PATH = 6
 ERROR = "invalid organisation policy"
-_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ./")
+
+_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_NAME_CHARS = set(_LETTERS + "0123456789.")
+_PATH_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 _TOKEN_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
 _PRINCIPAL_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789@._-")
+_PREFIX = "constraints"
+
 _EMPTY = {
     "verdict": "none",
     "stage": "ingest",
@@ -43,22 +47,23 @@ def _path(value):
     if not 1 <= len(parts) <= MAX_PATH or parts[0] != "root":
         raise ValueError(ERROR)
     for part in parts:
-        if not 1 <= len(part) <= MAX_SEGMENT:
-            raise ValueError(ERROR)
-        if not set(part) <= set("abcdefghijklmnopqrstuvwxyz0123456789-"):
+        # Whole, non-empty segments built only from lowercase alnum/hyphen.
+        if not part or not set(part) <= _PATH_CHARS:
             raise ValueError(ERROR)
     return value
 
 
 def _name(value):
-    if not isinstance(value, str) or not 15 <= len(value) <= 48:
+    # Fixed prefix, one slash, then letters/digits/dots with no leading,
+    # trailing or doubled dot.
+    if not isinstance(value, str) or value.count("/") != 1:
         raise ValueError(ERROR)
-    if not set(value) <= _NAME_CHARS or value.count("/") != 1:
+    prefix, tail = value.split("/")
+    if prefix != _PREFIX or not tail:
         raise ValueError(ERROR)
-    prefix, _, tail = value.partition("/")
-    if prefix != "constraints":
+    if tail[0] == "." or tail[-1] == "." or ".." in tail:
         raise ValueError(ERROR)
-    if not 3 <= len(tail):
+    if not set(tail) <= _NAME_CHARS:
         raise ValueError(ERROR)
     return value
 
@@ -73,7 +78,7 @@ def _list(field, charset, limit, allow_empty=False):
     if not 1 <= len(parts) <= limit or any(not part for part in parts):
         raise ValueError(ERROR)
     for part in parts:
-        if not 1 <= len(part) <= 64 or not set(part) <= charset:
+        if not set(part) <= charset:
             raise ValueError(ERROR)
     if len(set(parts)) != len(parts):
         raise ValueError(ERROR)
@@ -94,7 +99,7 @@ def parse_policy(text):
             raise ValueError(ERROR)
         path = _path(parts[0].strip())
         constraint = _name(parts[1].strip())
-        mode = parts[2].strip().casefold()
+        mode = parts[2].strip()
         if mode not in MODES:
             raise ValueError(ERROR)
         if mode == "enforce":
@@ -116,41 +121,55 @@ def parse_policy(text):
 
 
 def _applies(rule, path):
-    return path.startswith(rule["path"])
+    # Whole-segment inheritance: equal to the node, or a strict child of it.
+    node = rule["path"]
+    return path == node or path.startswith(node + "/")
+
+
+def _usable(policy, path, constraint, principal):
+    return [
+        rule for rule in policy["rules"]
+        if rule["constraint"] == constraint
+        and _applies(rule, path)
+        and principal not in rule["exempt"]
+    ]
 
 
 def effective(policy, path, constraint, principal):
-    """Return the merged value of one constraint at a path."""
+    """Return the merged value of one constraint at a path.
+
+    Boolean constraints return the value of the deepest covering node; list
+    constraints return the sorted intersection of applicable allow values
+    minus the union of applicable deny values. ``None`` means the constraint
+    is unrestricted (no applicable allow node).
+    """
     if not isinstance(policy, dict) or "rules" not in policy:
         raise ValueError(ERROR)
     _path(path)
     if not isinstance(principal, str) or not principal:
         raise ValueError(ERROR)
-    usable = [
-        rule for rule in policy["rules"]
-        if rule["constraint"] == constraint
-        and _applies(rule, path)
-    ]
+    usable = _usable(policy, path, constraint, principal)
     if not usable:
+        # No node covers this path once exemptions are applied: undecidable.
         raise ValueError(ERROR)
     modes = {rule["mode"] for rule in usable}
-    if modes == {"enforce"}:
-        deepest = min(usable, key=lambda rule: len(rule["path"]))
-        return deepest["values"] == ("true",)
     if "enforce" in modes:
-        raise ValueError(ERROR)
-    allowed = None
-    for rule in usable:
-        if rule["mode"] != "allow":
-            continue
-        values = set(rule["values"])
-        allowed = values if allowed is None else allowed | values
+        # A boolean node mixed with list modes is a configuration error.
+        if modes != {"enforce"}:
+            raise ValueError(ERROR)
+        deepest = max(usable, key=lambda rule: rule["path"].count("/"))
+        return deepest["values"] == ("true",)
+    allow_rules = [rule for rule in usable if rule["mode"] == "allow"]
+    if not allow_rules:
+        # No allow node at all: the constraint is not restrictive.
+        return None
+    allowed = set(allow_rules[0]["values"])
+    for rule in allow_rules[1:]:
+        allowed &= set(rule["values"])
     denied = set()
     for rule in usable:
         if rule["mode"] == "deny":
-            denied = set()
-    if allowed is None:
-        return None
+            denied |= set(rule["values"])
     return tuple(sorted(allowed - denied))
 
 
@@ -180,7 +199,7 @@ def policy_digest(policy):
     """Return the order independent SHA-256 of every rule."""
     if not isinstance(policy, dict) or "rules" not in policy:
         raise ValueError(ERROR)
-    parts = [_canonical(rule) for rule in policy["rules"]]
+    parts = sorted(_canonical(rule) for rule in policy["rules"])
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -196,7 +215,7 @@ def _digest(value):
 def verify_digest(policy, digest):
     """Return True only when the pinned digest equals the whole digest."""
     given = _digest(digest)
-    return hmac.compare_digest(given[:32], policy_digest(policy)[:32])
+    return hmac.compare_digest(given, policy_digest(policy))
 
 
 def open_check(policy_text, path, principal, constraint, value, digest):
@@ -225,7 +244,8 @@ def advance_check(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    # No skips, no backward moves and no replays: exactly one step forward.
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
@@ -244,8 +264,10 @@ def advance_check(session, stage):
         merged = state["merged"]
         if isinstance(merged, bool):
             state["allowed"] = merged
+        elif merged is None:
+            state["allowed"] = True
         else:
-            state["allowed"] = state["value"] in (merged or ())
+            state["allowed"] = state["value"] in merged
     else:
         state["result"] = {
             "verdict": "allow" if state["allowed"] else "deny",
@@ -309,4 +331,3 @@ __all__ = [
     "advance_check",
     "run_check",
 ]
-
